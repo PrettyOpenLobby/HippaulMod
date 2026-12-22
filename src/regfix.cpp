@@ -935,6 +935,52 @@ static void repair_comclass(const TitleReg* t, const char* installdir)
             register_comclass(&g_comclasses[i], installdir);
 }
 
+// ---------------------------------------------------------------- data folder
+//
+// Tetra Master finds its files through a value of its own, not through
+// InstallFolder: <hive>\SquareEnix\TetraMaster\LOADDIR. When the read fails, TM.dll
+// falls back to the literal "c:\", its search for c:\data/gW*.dat finds nothing, and
+// the game runs with no art at all: a black screen (player report, 2026-12-16).
+// SE's installer writes the value; a title registered by us never had it.
+//
+// Written in SE's own form, "<...>\SquareEnix/TetraMaster/". The game appends
+// "data/..." to it as is, so the trailing separator is required.
+static const char kTmDataKey[] = "SquareEnix\\TetraMaster";
+static const size_t kTmDataCap = 100;   // TM.dll's buffer, terminator included
+
+static bool datadir_present(const TitleReg* t)
+{
+    if (strcmp(t->id, "0002") != 0) return true;      // no other title has one
+    char sub[256], cur[MAX_PATH];
+    _snprintf_s(sub, sizeof(sub), _TRUNCATE, "%s\\%s", g_hive, kTmDataKey);
+    return read_sz_at(sub, "LOADDIR", cur, sizeof(cur)) && cur[0];
+}
+
+// Create the value when it is missing or empty. A value that names a folder is
+// never changed. False only when a needed write failed.
+static bool repair_datadir(const TitleReg* t, const char* installdir)
+{
+    if (datadir_present(t)) return true;
+    char val[MAX_PATH];
+    _snprintf_s(val, sizeof(val), _TRUNCATE, "%s", installdir);
+    size_t n = strlen(val);
+    while (n && (val[n-1] == '\\' || val[n-1] == '/')) val[--n] = 0;
+    char* leaf = strrchr(val, '\\');
+    if (leaf) *leaf = '/';
+    strcat_s(val, "/");
+    char sub[256];
+    _snprintf_s(sub, sizeof(sub), _TRUNCATE, "%s\\%s", g_hive, kTmDataKey);
+    if (!set_sz(sub, "LOADDIR", val)) {
+        rep("      LOADDIR (the game's data folder) write FAILED -- need elevation?");
+        return false;
+    }
+    rep("      LOADDIR was missing, now %s", val);
+    if (strlen(val) >= kTmDataCap)
+        rep("      WARNING: that path is too long for the game (%u characters at most)",
+            (unsigned)(kTmDataCap - 1));
+    return true;
+}
+
 // Why a candidate folder is not usable -- the distinction that matters, because a
 // present-but-file.txt-less folder (the Friend List ships none) is a DIFFERENT problem
 // from a folder that is not there at all, and only one of them is regfix's to fix.
@@ -1036,6 +1082,12 @@ int regfix_scan(char* out, size_t cch, int apply)
             }
             // Registered at a path FFXi.dll's own install-path check rejects (FFXI-9001).
             if (reg[0] && !comclasses_servers_ok(t->id, reg))     strcat_s(miss, " ComServerPath");
+            // Before the file check: a stub whose download has not run yet needs it too,
+            // or the first launch after the download is the black one.
+            if (reg[0] && !datadir_present(t)) {
+                if (!apply)                      strcat_s(miss, " LOADDIR");
+                else if (!repair_datadir(t, reg)) strcat_s(miss, " LOADDIR");
+            }
             const char* fverdict = reg[0] ? folder_verdict(reg) : "InstallFolder is empty";
             if (fverdict) {
                 rep("%s %-22s BROKEN -- %s", t->id, t->folder, fverdict);
@@ -1149,6 +1201,7 @@ int regfix_scan(char* out, size_t cch, int apply)
         }
         repair_patchver(insub, t, found);
         repair_comclass(t, found);
+        repair_datadir(t, found);
         repair_fmo_iids(t, found);
         rep("      NOTE Interface/Product not written (crypto-tied, v1) -- if it appears");
         rep("      but fails Check Files or launch, that pair is why.");
@@ -1569,6 +1622,7 @@ int setitle_install(const char* id, char* out, size_t cch)
     }
     char existing[MAX_PATH];
     if (setitle_registered_folder(id, existing, sizeof(existing))) {
+        repair_datadir(t, existing);        // registered by a build that did not write it
         rep("%s is already installed in %s.", name, existing);
         g_rep = NULL; return 0;
     }
@@ -1594,6 +1648,8 @@ int setitle_install(const char* id, char* out, size_t cch)
         _snprintf_s(sub, sizeof(sub), _TRUNCATE, "%s\\ContentsIID", g_hive);
         ok &= set_sz(sub, t->id, t->iid);
     }
+
+    ok &= repair_datadir(t, folder);
 
     if (t->needs_interface) {
         char insub[256];
