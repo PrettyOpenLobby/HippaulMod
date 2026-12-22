@@ -63,12 +63,14 @@ struct TitleReg {
 //   Product:   0001 is ZERO BYTES; 0011 and 0014 are real 288-byte blobs
 // FMO needing neither is why it is the one title the easy tier alone can launch.
 //
-// IMPORTANT: needs_product is 0 EVERYWHERE, deliberately. FFXI was briefly marked as needing it
+// IMPORTANT: needs_product is 1 ONLY for 0011 and 0014. FFXI was briefly marked as needing it
 // because the value EXISTS -- but it is zero-length, which is an installer artifact and
 // not a requirement, and FFXI launches fine on a machine with no such value. Reporting
 // it missing was a false alarm on a title that plainly works, caught in the field.
-// FE/FL do carry real blobs, but nothing has yet shown they are REQUIRED, and asserting
-// that would be the same unfounded claim in the other direction.
+// Fantasy Earth's is required: before launching it the Viewer decrypts Product\0011 and
+// compares it with "0011_<region>", and a missing or unreadable value is what puts up
+// "the beta test is installed, install the retail version". Real installs of 0011 and
+// 0014 both carry the value. See repair_product.
 //
 // version = what a repaired patch.ver should claim. These are the versions our own
 // patch server serves for each title, which is right for a title copied from an install
@@ -78,8 +80,8 @@ static const TitleReg g_titles[] = {
     { "0001", "FINAL FANTASY XI",     1, NULL, NULL, 53001, 1, 0, "30260703_1" },
     { "0002", "TetraMaster",          0, NULL, NULL, 53002, 1, 0, "20030429_0" },
     { "0004", "FRONT MISSION ONLINE", 1, "94603A98-0067-4F41-89BC-7F89304D6E28", "2031D0EF-97FA-48AE-A3FD-8260C380029A", 53004, 0, 0, "0000000000" },
-    { "0011", "FantasyEarth",         1, "0DD61D2C-4C17-464C-AEA3-2D248DC89C86", "30B9D121-E007-41C9-825E-E8F5E3D55D59", 53011, 1, 0, "20051220_1" },
-    { "0014", "PlayOnlineFriendList", 0, NULL, NULL, 53014, 1, 0, "20071010_1" },
+    { "0011", "FantasyEarth",         1, "0DD61D2C-4C17-464C-AEA3-2D248DC89C86", "30B9D121-E007-41C9-825E-E8F5E3D55D59", 53011, 1, 1, "20051220_1" },
+    { "0014", "PlayOnlineFriendList", 0, NULL, NULL, 53014, 1, 1, "20071010_1" },
     // 0015 = FINAL FANTASY XI Test Server (sqpolcts.bin record 15, registered 2011/07/20,
     // launchable flag 1). It has had an accept arm in the Check Files enumerator all along
     // -- ids 1/2/14/15/1000 are the only five -- and was invisible for exactly one reason:
@@ -981,6 +983,74 @@ static bool repair_datadir(const TitleReg* t, const char* installdir)
     return true;
 }
 
+// Product\NNNN: the edition stamp SE's installer writes. Same 288-byte format and key as
+// patch.ver, holding "<id>_<region>" ("0011_01" on a US Viewer, "0014_00" on a Japanese
+// one, both read back from real installs).
+//
+// The Viewer refuses Fantasy Earth without it and calls the install a beta. patches.cpp
+// lifts that refusal by editing app.dll, at an address that only fits one Viewer build.
+// A correct value passes the Viewer's own check, so it does not depend on the build.
+// It says nothing about which files are present, so the first download still runs.
+static bool product_ok(const TitleReg* t)
+{
+    if (!t->needs_product) return true;
+    char sub[256], key[64] = "", text[64] = "";
+    _snprintf_s(sub, sizeof(sub), _TRUNCATE, "%s\\Interface", g_hive);
+    if (!read_sz(sub, t->id, key, sizeof(key)) || !key[0]) return false;
+    _snprintf_s(sub, sizeof(sub), _TRUNCATE, "%s\\Product", g_hive);
+    unsigned char cur[0x120];
+    HKEY h; DWORD ty = 0, sz = sizeof(cur);
+    if (rok(HKEY_LOCAL_MACHINE, sub, 0, KEY_READ, &h) != ERROR_SUCCESS) return false;
+    LONG r = rqv(h, t->id, NULL, &ty, cur, &sz);
+    rck(h);
+    // Any readable stamp is SE's own and stays, whatever region it names.
+    return r == ERROR_SUCCESS && ty == REG_BINARY && sz == sizeof(cur)
+        && patchver_read_blob(cur, atoi(t->id), key, text, sizeof(text));
+}
+
+static bool repair_product(const TitleReg* t)
+{
+    if (product_ok(t)) return true;
+    char sub[256], key[64] = "", text[64], check[64] = "";
+    _snprintf_s(sub, sizeof(sub), _TRUNCATE, "%s\\Interface", g_hive);
+    if (!read_sz(sub, t->id, key, sizeof(key)) || !key[0]) return false;   // nothing to key it to
+
+    unsigned char blob[0x120];
+    _snprintf_s(text, sizeof(text), _TRUNCATE, "%s_%02d", t->id, hive_region());
+    patchver_make_blob(text, atoi(t->id), key, blob);
+    if (!patchver_read_blob(blob, atoi(t->id), key, check, sizeof(check)) || strcmp(check, text) != 0) {
+        rep("      Product stamp NOT written: internal check failed");
+        return false;
+    }
+
+    _snprintf_s(sub, sizeof(sub), _TRUNCATE, "%s\\Product", g_hive);
+    HKEY h; DWORD disp;
+    if (rcke(HKEY_LOCAL_MACHINE, sub, 0, NULL, 0, KEY_READ | KEY_WRITE, NULL, &h, &disp) != ERROR_SUCCESS) {
+        rep("      Product stamp write FAILED -- need elevation?");
+        return false;
+    }
+    // A value that does not decrypt is no use to the Viewer, but keep the first one.
+    unsigned char old[1024]; DWORD ty = 0, sz = sizeof(old);
+    bool had = rqv(h, t->id, NULL, &ty, old, &sz) == ERROR_SUCCESS && sz;
+    char bak[32];
+    _snprintf_s(bak, sizeof(bak), _TRUNCATE, "%s.bak-polshim", t->id);
+    if (had && rqv(h, bak, NULL, NULL, NULL, NULL) != ERROR_SUCCESS)
+        rsv(h, bak, 0, ty, old, sz);
+    LONG r = rsv(h, t->id, 0, REG_BINARY, blob, sizeof(blob));
+    rck(h);
+    if (r != ERROR_SUCCESS) {
+        rep("      Product stamp write FAILED (%ld) -- need elevation?", r);
+        return false;
+    }
+    if (!had) {
+        FILE* f = fopen(g_sidecar, "a");
+        if (f) { fprintf(f, "%s|%s\n", sub, t->id); fclose(f); }
+    }
+    rep("      Product stamp was %s, now %s", had ? "unreadable" : "missing", text);
+    logf("[regfix] %s: Product stamp was %s, wrote %s", t->id, had ? "unreadable" : "missing", text);
+    return true;
+}
+
 // Why a candidate folder is not usable -- the distinction that matters, because a
 // present-but-file.txt-less folder (the Friend List ships none) is a DIFFERENT problem
 // from a folder that is not there at all, and only one of them is regfix's to fix.
@@ -1056,7 +1126,8 @@ int regfix_scan(char* out, size_t cch, int apply)
         if (value_exists(ifsub, t->id)) {
             char miss[256] = "";
             if (t->needs_interface && !value_exists(insub, t->id)) strcat_s(miss, " Interface");
-            if (t->needs_product   && !value_exists(prsub, t->id)) strcat_s(miss, " Product");
+            // Before the file check below, so a stub that has not downloaded yet is healed.
+            if (!product_ok(t) && !(apply && repair_product(t)))   strcat_s(miss, " Product");
             if (t->clsid && !value_exists(csub, t->id))            strcat_s(miss, " ContentsCLSID");
             if (t->iid   && !value_exists(isub, t->id))            strcat_s(miss, " ContentsIID");
             // The COM class the enumerator asks ProgIDFromCLSID about. Missing it is
@@ -1147,6 +1218,7 @@ int regfix_scan(char* out, size_t cch, int apply)
                 // gating the version-stamp check on "Interface is MISSING" is exactly the
                 // mistake that let a title with a WRONG stamp through untouched.
                 repair_patchver(insub, t, reg);
+                repair_product(t);      // again: the line above may have made its key
                 repair_contents_guids(csub, isub, t);   // this path never wrote them at all
                 repair_comclass(t, reg);
                 repair_fmo_iids(t, reg);
@@ -1200,11 +1272,10 @@ int regfix_scan(char* out, size_t cch, int apply)
             repair_contents_guids(csub, isub, t);
         }
         repair_patchver(insub, t, found);
+        repair_product(t);
         repair_comclass(t, found);
         repair_datadir(t, found);
         repair_fmo_iids(t, found);
-        rep("      NOTE Interface/Product not written (crypto-tied, v1) -- if it appears");
-        rep("      but fails Check Files or launch, that pair is why.");
     }
 
     rep("");
@@ -1622,7 +1693,8 @@ int setitle_install(const char* id, char* out, size_t cch)
     }
     char existing[MAX_PATH];
     if (setitle_registered_folder(id, existing, sizeof(existing))) {
-        repair_datadir(t, existing);        // registered by a build that did not write it
+        repair_datadir(t, existing);        // registered by a build that did not write these
+        repair_product(t);
         rep("%s is already installed in %s.", name, existing);
         g_rep = NULL; return 0;
     }
@@ -1679,6 +1751,7 @@ int setitle_install(const char* id, char* out, size_t cch)
             ok &= set_sz(insub, t->id, key);
         }
     }
+    ok &= repair_product(t);
 
     // Last, as SE's installers do it: the games menu lists a title once its
     // install folder is known. Trailing separator where SE's value carries one.

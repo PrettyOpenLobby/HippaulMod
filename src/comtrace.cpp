@@ -720,6 +720,18 @@ static void record(const char* api, const GUID& clsid, const GUID* iid,
     caller_desc(ra, who, sizeof(who));
 
     if (SUCCEEDED(hr)) {
+        // One caller activating the same class over and over (xinput1_4 does, on every
+        // poll with no pad plugged in) wrote thousands of identical lines, and a bug
+        // report only carries the end of the log. Say it a few times, then rarely.
+        static struct { volatile LONG key, n; } seen[64];
+        LONG k = (LONG)((ULONG_PTR)ra ^ clsid.Data1), n = 0;
+        if (!k) k = 1;
+        for (int i = 0; i < 64; i++) {
+            LONG was = InterlockedCompareExchange(&seen[i].key, k, 0);
+            if (was == 0 || was == k) { n = InterlockedIncrement(&seen[i].n); break; }
+        }
+        if (n > 5 && n % 1000) return;
+        if (n == 5) logf("[com] the next line repeats; from here only every 1000th is logged");
         logf("[com] %s clsid=%s (%s) iid=%s ctx=%s -> OK%s", api, cs, cn,
              iid ? iid_name(*iid, in, sizeof(in)) : "-", xs, who);
         return;
